@@ -1,0 +1,152 @@
+@page "/test"
+@inherits AstraComponent
+@inject ICourses Api
+@inject AstraCaching Caching
+
+@* The razor file owns the methods. The generator makes CoursesStore from them, see CoursesStore.g.cs, together
+   with the injected Store property this page reads it through, so there is no @inject for it here. Any other
+   component injects CoursesStore itself to read what this page fetched. Only this page fetches. *@
+
+<h1>Courses</h1>
+
+@if (Store.GetCourses.IsLoading)
+{
+   <p>Loading</p>
+}
+else if (Store.GetCourses.IsSucceeded)
+{
+   @foreach (var course in Store.GetCourses.Data)
+   {
+      var detail = Store.GetCourseDetail(course.Id);
+      <div>
+         <p>@course.Name</p>
+         <button @onclick="() => detail.Execute()">View details</button>
+         @if (detail.IsLoading)
+         {
+            <button @onclick="() => detail.Cancel()">Cancel</button>
+         }
+         @if (detail.IsFaulted)
+         {
+            <div class="danger">Error loading details of course @course.Name</div>
+         }
+         @if (detail.IsSucceeded)
+         {
+            <p>@detail.Data.Description</p>
+         }
+      </div>
+   }
+}
+
+<input value="@name" @oninput="Typed" placeholder="New course" />
+@if (draftLost)
+{
+   <p class="muted">Your draft will not survive a reload.</p>
+}
+<button @onclick="() => Store.CreateCourse.Execute(new NewCourse(name))" disabled="@Store.CreateCourse.IsRunning">
+   Create
+</button>
+@if (Store.CreateCourse.Failure is NameTaken taken)
+{
+   <p class="warn">@taken.Name is already a course.</p>
+}
+else if (Store.CreateCourse.Failure is Forbidden)
+{
+   <p class="warn">You cannot create courses here.</p>
+}
+
+@code {
+   string name = "";
+
+   // Decision 15: manual caching goes through a typed key declared once with its name and storage. Set, Get and
+   // Invalidate take the key and nothing else, so Get needs no type argument and a wrong type is a compile
+   // error. Get is a plain read: a Set elsewhere does not draw this page; a [Query] over the entry would.
+   // The string overloads, Caching.Invalidate("courses"), remain for keys written in attributes.
+   // Decision 16: storage can fail. localStorage throws when full or blocked, and JSON can refuse a value. Set
+   // returns false then, and Get returns Found false for a missing or unreadable entry; both report the
+   // exception to the error sink so it is not lost. InMemory never fails. Nothing throws into the page.
+   // Decision 17: everything on the service is async, because localStorage is only reachable through JavaScript
+   // and on Server that is a round trip. InMemory completes synchronously inside the same ValueTask, so the
+   // page pays nothing for it. Handle Invalidate and Set are ValueTask for the same reason.
+   static readonly CacheKey<string> Draft = new("course-draft", CacheType.LocalStorage);
+
+   protected override async Task OnInitializedAsync()
+   {
+      var draft = await Caching.Get(Draft);
+      if (draft.Found)
+         name = draft.Value;
+   }
+
+   async Task Typed(ChangeEventArgs args)
+   {
+      name = args.Value?.ToString() ?? "";
+      if (!await Caching.Set(Draft, name))
+         draftLost = true;
+   }
+
+   bool draftLost;
+
+   // Decision 1: the handle has the method's exact name, Store.GetCourses, because the handle lives on the
+   // store and the method on the page. [Query(Name = "...")] overrides it when wanted.
+   // Decision 13: caching is its own attribute. Without [Cache] a query is a plain read: fetch on first read,
+   // state on the handle, nothing kept when the page leaves. With [Cache] the entry belongs to the AstraCaching
+   // service: it shows while a refetch runs, it stays after the page leaves, and any handle in any store with
+   // the same key reads it. Type is InMemory unless said otherwise. Key is optional and defaults to the method;
+   // written out, the app can invalidate it from anywhere by name.
+   // As built: the store takes AstraCaching and makes the handle with the key, see CoursesStore.g.cs. Execute
+   // shows the entry at once and fetches behind it; a fetch writes the entry; Invalidate() is the service's
+   // Invalidate("courses"), and every handle on the key follows. Readers that redraw on their own are not
+   // built: the page that invalidates is drawn by its [OnEvent] Redraw, other pages are not told yet.
+   [Query]
+   [Cache(Key = "courses")]
+   Task<List<Course>> GetCourses(CancellationToken token)
+      => Api.List(token);
+
+   // Decision 2: the parameters, minus the token, are the arguments of the entry. The handle is a generated
+   // method with the same parameters, Store.GetCourseDetail(id), and the same call is the same entry. Two or
+   // more parameters are a tuple underneath, which the page never writes. Arguments must have value equality;
+   // the analyzer flags a class without Equals. Caching.Invalidate("coursedetail") clears every argument.
+   // As built: Store.GetCourseDetail(id) is generated, beside Store.GetCourseDetailEntries for Invalidate(id),
+   // InvalidateAll and the Provide. The value equality analyzer is not written yet.
+   // Decision 14: LocalStorage goes through JSON, so under Native AOT the type must be in the
+   // JsonSerializerContext given once to AddAstra(); the analyzer errors otherwise. The service prefixes every
+   // stored key with a version from Program.cs, so last week's build cannot feed this week's code.
+   [Query]
+   [Cache(Key = "coursedetail", Type = CacheType.LocalStorage)]
+   Task<CourseDetail> GetCourseDetail(Guid courseId, CancellationToken token)
+      => Api.Detail(courseId, token);
+
+   // Decision 3: a union return, with the failing cases marked IFailure, as the old Astra did for OneOf, but the
+   // generator does the split at compile time. The one case that is not an IFailure is Data; the others arrive in Failure,
+   // typed IFailure, which the page matches. Two non-failure cases is an analyzer error. A failure is an answer
+   // and is never retried; a fault is a throw and is.
+   // As built: Command<TInput> exists, made by hand with its run delegate, see the sample's NoteEditor. Not yet:
+   // the [Command] attribute, the generated handle on the store, the result and the union split.
+   [Command]
+   Task<Outcome<Course, NameTaken, Forbidden>> CreateCourse(NewCourse input, CancellationToken token)
+      => Api.Create(input, token);
+
+   // Decision 4: a handler is void or Task and the page draws after it, as Blazor does for its own events.
+   // Redraw = false says no. The analyzer hints it for a body that only calls Invalidate, Set or Execute,
+   // because the handles draw their readers on their own.
+   // Store.GetCourses.Invalidate() is Caching.Invalidate("courses") and nothing more: the service owns the
+   // entry, knows where it is stored, and tells every handle on that key. Handles with readers refetch, the
+   // rest forget.
+   [OnEvent(Redraw = false)]
+   async Task OnCreated(CourseCreated created)
+   {
+      await Store.GetCourses.Invalidate();
+      await Caching.Invalidate(Draft);
+   }
+
+   // Decision 12: while this page is on screen it provides every handle in CoursesStore. A cached entry stays
+   // in the service after the page leaves, and the next instance of this page refetches it if it was
+   // invalidated meanwhile. Execute on a command with no provider throws, naming this page.
+   // As built: the generated half of this page implements IAstraAttachable, see CoursesStore.g.cs, whose
+   // AstraAttach subscribes the handlers and provides the methods and whose AstraDetach undoes it, and the
+   // store is registered by the generated AddAstraStores() in Program.cs. AstraComponent calls attach once
+   // before the first parameters and detach on dispose, so the page writes neither. A page that needs its own
+   // dispose overrides OnDispose. A page with attributes that does not inherit AstraComponent is ASTRA024.
+   // Decision 19: the generated half declares the injected Store property, so the page has no @inject for its
+   // own store and the name is always Store. The alternative was the page writing @inject CoursesStore Store
+   // and the generator reading the directive to learn the name.
+}
