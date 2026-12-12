@@ -1,5 +1,9 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/Astra/Astra.csproj" />
+    <Project Path="src/Astra.Analyzers/Astra.Analyzers.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Astra.Tests/Astra.Tests.csproj" />
   </Folder>
 </Solution>
